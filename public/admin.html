@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#101114">
+    <title>Admin — Kilo Movies</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Space+Grotesk:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="/styles.css">
+    <script src="/admin.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <a class="brand" href="/" aria-label="Kilo Movies home"><span class="brand-mark">K</span><span>KILO<span class="brand-light">MOVIES</span></span></a>
+      <nav class="top-actions" aria-label="Admin navigation">
+        <a class="nav-link" href="/#library">Library</a>
+        <a class="button button-outline" href="/?adminLogin=1">Admin sign in</a>
+      </nav>
+    </header>
+
+    <main class="admin-page">
+      <div class="admin-heading">
+        <div><div class="eyebrow">KILO MOVIES ADMIN</div><h1>Library <span>management.</span></h1><p>Add movies, update their details, and keep the conversation tidy—all from here.</p></div>
+        <button class="button button-outline" id="admin-logout" type="button">Log out</button>
+      </div>
+      <p class="admin-notice" id="admin-notice" role="status" aria-live="polite"></p>
+
+      <section class="admin-section" aria-labelledby="add-movie-title">
+        <div class="admin-section-heading"><div><div class="eyebrow">NEW RELEASE</div><h2 id="add-movie-title">Add a movie</h2></div></div>
+        <form class="stack-form admin-upload-form" action="/admin/add" method="POST" enctype="multipart/form-data">
+          <label>Movie title<input name="title" required></label>
+          <div class="form-split"><label>VJ name<input name="vj"></label><label>Category<input name="category"></label></div>
+          <label>About this movie<textarea name="description"></textarea></label>
+          <label>Poster URL<input name="posterUrl"></label>
+          <label>Video URL<input name="videoUrl"></label>
+          <label class="file-picker"><span class="file-icon" aria-hidden="true">↑</span><span><b>Choose a poster photo</b><small>JPG, JFIF, PNG or WebP · optional · up to 10 MB</small></span><input type="file" name="poster" accept=".jpg,.jpeg,.jfif,.png,.webp,image/jpeg,image/png,image/webp"></label>
+          <label class="file-picker"><span class="file-icon" aria-hidden="true">↑</span><span><b>Choose a video file</b><small>MP4, MOV, WebM, MKV, AVI or OGV · optional · up to 5 GB</small></span><input type="file" name="video"></label>
+          <button class="button button-primary" type="submit">Add to library <span aria-hidden="true">→</span></button>
+        </form>
+      </section>
+
+      <section class="admin-section" aria-labelledby="manage-movies-title">
+        <div class="admin-section-heading"><div><div class="eyebrow">YOUR COLLECTION</div><h2 id="manage-movies-title">Movies <span id="admin-movie-count"><!-- MOVIE_COUNT --></span></h2></div></div>
+        <div class="admin-movie-list" id="admin-movie-list" aria-live="polite"></div>
+      </section>
+
+      <section class="admin-section" aria-labelledby="manage-comments-title">
+        <div class="admin-section-heading"><div><div class="eyebrow">HOST FEEDBACK</div><h2 id="manage-comments-title">All comments <span id="admin-comment-count"></span></h2></div></div>
+        <div class="admin-comment-list" id="admin-comment-list" aria-live="polite"></div>
+      </section>
+    </main>
+    <footer><a class="brand footer-brand" href="/"><span class="brand-mark">K</span><span>KILO<span class="brand-light">MOVIES</span></span></a><span>GOOD MOVIES. GOOD PEOPLE. GOOD TIMES.</span><span>© <span id="year-now"></span> Kilo Movies</span></footer>
+  </body>
+</html>
