@@ -40,6 +40,10 @@ function createApp(options = {}) {
   const formUploadsDir = path.join(dataDir, 'uploads');
   const databasePath = path.join(dataDir, 'movies.json');
   const adminPassword = options.adminPassword ?? process.env.ADMIN_PASSWORD ?? 'kezia123';
+  const mediaCloudinary = options.cloudinary || cloudinary;
+  const jsonBinBinId = options.jsonBinBinId ?? process.env.JSONBIN_BIN_ID;
+  const jsonBinKey = options.jsonBinKey ?? process.env.JSONBIN_KEY;
+  const jsonBinFetch = options.jsonBinFetch || globalThis.fetch;
   const sessions = new Map();
 
   fs.mkdirSync(dataDir, { recursive: true });
@@ -51,9 +55,9 @@ function createApp(options = {}) {
     } catch {}
 
     try {
-      if (!process.env.JSONBIN_BIN_ID || !process.env.JSONBIN_KEY) return [];
-      const response = await fetch(`https://api.jsonbin.io/v3/b/${process.env.JSONBIN_BIN_ID}/latest`, {
-        headers: { 'X-Master-Key': process.env.JSONBIN_KEY },
+      if (!jsonBinBinId || !jsonBinKey) return [];
+      const response = await jsonBinFetch(`https://api.jsonbin.io/v3/b/${jsonBinBinId}/latest`, {
+        headers: { 'X-Master-Key': jsonBinKey },
       });
       if (!response.ok) return [];
       const result = await response.json();
@@ -71,14 +75,50 @@ function createApp(options = {}) {
     fs.renameSync(temporaryPath, databasePath);
 
     try {
-      if (!process.env.JSONBIN_BIN_ID || !process.env.JSONBIN_KEY) return;
-      const response = await fetch(`https://api.jsonbin.io/v3/b/${process.env.JSONBIN_BIN_ID}`, {
+      if (!jsonBinBinId || !jsonBinKey) return;
+      const mediaUrl = (value) => {
+        if (typeof value !== 'string') return null;
+        if (value.startsWith('/') && !value.startsWith('//')) return value;
+        try {
+          const url = new URL(value);
+          return ['http:', 'https:'].includes(url.protocol) ? url.toString() : null;
+        } catch {
+          return null;
+        }
+      };
+      const jsonBinMovies = movies.map((movie) => ({
+        id: movie.id,
+        title: movie.title,
+        vjName: movie.vjName,
+        genre: movie.genre,
+        category: movie.category,
+        description: movie.description,
+        year: movie.year,
+        fileName: movie.fileName,
+        storageName: movie.storageName,
+        storageDirectory: movie.storageDirectory,
+        mimeType: movie.mimeType,
+        size: movie.size,
+        videoUrl: mediaUrl(movie.videoUrl),
+        posterStorageName: movie.posterStorageName,
+        posterStorageDirectory: movie.posterStorageDirectory,
+        posterMimeType: movie.posterMimeType,
+        posterUrl: mediaUrl(movie.posterUrl),
+        uploadedAt: movie.uploadedAt,
+        comments: Array.isArray(movie.comments) ? movie.comments.map((comment) => ({
+          id: comment.id,
+          name: comment.name,
+          text: comment.text,
+          createdAt: comment.createdAt,
+        })) : [],
+      }));
+      const response = await jsonBinFetch(`https://api.jsonbin.io/v3/b/${jsonBinBinId}`, {
         method: 'PUT',
         headers: {
           'Content-Type': 'application/json',
-          'X-Master-Key': process.env.JSONBIN_KEY,
+          'X-Master-Key': jsonBinKey,
         },
-        body: JSON.stringify(movies),
+        body: JSON.stringify(jsonBinMovies),
       });
       if (!response.ok) console.error(`JSONBin library update failed with HTTP ${response.status}.`);
     } catch (error) {
@@ -92,7 +132,7 @@ function createApp(options = {}) {
 
   async function deleteCloudinaryAsset(publicId, resourceType) {
     if (publicId) {
-      await cloudinary.uploader.destroy(publicId, { resource_type: resourceType }).catch(() => {});
+      await mediaCloudinary.uploader.destroy(publicId, { resource_type: resourceType }).catch(() => {});
     }
   }
 
@@ -130,15 +170,15 @@ function createApp(options = {}) {
   }
 
   const cloudinaryStorage = new CloudinaryStorage({
-    cloudinary,
+    cloudinary: mediaCloudinary,
     params: async (_req, file) => ({
       folder: file.fieldname === 'poster' ? 'kito-movies/posters' : 'kito-movies/videos',
       resource_type: file.fieldname === 'poster' ? 'image' : 'video',
       public_id: crypto.randomUUID(),
     }),
   });
-  cloudinaryStorage._removeFile = (req, file, callback) => {
-    cloudinary.uploader.destroy(file.filename, {
+  if (!options.cloudinary) cloudinaryStorage._removeFile = (req, file, callback) => {
+    mediaCloudinary.uploader.destroy(file.filename, {
       invalidate: true,
       resource_type: file.fieldname === 'poster' ? 'image' : 'video',
     }, callback);
@@ -158,7 +198,7 @@ function createApp(options = {}) {
   };
   const uploadOptions = {
     storage: cloudinaryStorage,
-    limits: { fileSize: 5 * 1024 * 1024 * 1024, files: 2 },
+    limits: { fileSize: options.uploadFileSizeLimit ?? 5 * 1024 * 1024 * 1024, files: 2 },
     fileFilter,
   };
   const upload = multer(uploadOptions);
@@ -166,7 +206,7 @@ function createApp(options = {}) {
 
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '20kb' }));
+  app.use(express.json({ limit: '1mb' }));
   app.use(express.static(path.join(__dirname, 'public')));
   app.use('/uploads', express.static(formUploadsDir, {
     setHeaders: (res, filePath) => {
@@ -218,7 +258,7 @@ function createApp(options = {}) {
     }
     if (posterFile && posterFile.size > MAX_POSTER_SIZE) {
       await removeUploadedFiles(uploadedFiles);
-      return res.status(413).send('The poster image must be 10 MB or smaller.');
+      return res.status(413).send('File too large, use a URL or smaller file');
     }
 
     try {
@@ -308,7 +348,7 @@ function createApp(options = {}) {
     }
     if (posterFile && posterFile.size > MAX_POSTER_SIZE) {
       await removeUploadedFiles(uploadedFiles);
-      return res.status(413).json({ error: 'The poster image must be 10 MB or smaller.' });
+      return res.status(413).json({ error: 'File too large, use a URL or smaller file' });
     }
 
     try {
@@ -355,7 +395,7 @@ function createApp(options = {}) {
     }
     if (posterFile && posterFile.size > MAX_POSTER_SIZE) {
       await removeUploadedFiles([posterFile]);
-      return res.status(413).json({ error: 'The poster image must be 10 MB or smaller.' });
+      return res.status(413).json({ error: 'File too large, use a URL or smaller file' });
     }
 
     try {
@@ -474,9 +514,11 @@ function createApp(options = {}) {
   });
 
   app.use((error, _req, res, _next) => {
+    if (error.type === 'entity.too.large' || error.status === 413) {
+      return res.status(413).json({ error: 'File too large, use a URL or smaller file' });
+    }
     if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
-      if (error.field === 'poster') return res.status(413).json({ error: 'The poster image must be 10 MB or smaller.' });
-      return res.status(413).json({ error: 'This video is larger than the 5 GB upload limit.' });
+      return res.status(413).json({ error: 'File too large, use a URL or smaller file' });
     }
     if (error instanceof multer.MulterError && error.code === 'LIMIT_UNEXPECTED_FILE') {
       return res.status(400).json({ error: 'Upload one video and at most one poster image.' });
