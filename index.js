@@ -177,6 +177,48 @@ function createApp(options = {}) {
       public_id: crypto.randomUUID(),
     }),
   });
+  cloudinaryStorage.upload = (uploadOptions, file) => new Promise((resolve, reject) => {
+    let cloudinaryStream;
+    let settled = false;
+    const rejectUpload = (cause) => {
+      if (settled) return;
+      settled = true;
+      file.stream.unpipe(cloudinaryStream);
+      if (cloudinaryStream && !cloudinaryStream.destroyed) cloudinaryStream.destroy();
+      const error = new Error('Cloudinary upload failed.');
+      error.code = 'CLOUDINARY_UPLOAD_FAILED';
+      error.http_code = cause?.http_code;
+      error.uploadField = file.fieldname;
+      error.cause = cause;
+      reject(error);
+    };
+    const completeUpload = (error, result) => {
+      if (error) return rejectUpload(error);
+      if (!result?.secure_url || !result?.public_id) {
+        return rejectUpload(new Error('Cloudinary returned an incomplete upload response.'));
+      }
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+
+    try {
+      if (file.fieldname === 'poster') {
+        cloudinaryStream = mediaCloudinary.uploader.upload_stream(completeUpload, uploadOptions);
+      } else {
+        cloudinaryStream = mediaCloudinary.uploader.upload_chunked_stream(completeUpload, {
+          ...uploadOptions,
+          chunk_size: options.cloudinaryChunkSize ?? 20_000_000,
+          timeout: options.cloudinaryUploadTimeoutMs ?? 10 * 60 * 1000,
+        });
+      }
+      file.stream.once('error', rejectUpload);
+      cloudinaryStream.once('error', rejectUpload);
+      file.stream.pipe(cloudinaryStream);
+    } catch (error) {
+      rejectUpload(error);
+    }
+  });
   if (!options.cloudinary) cloudinaryStorage._removeFile = (req, file, callback) => {
     mediaCloudinary.uploader.destroy(file.filename, {
       invalidate: true,
@@ -516,6 +558,18 @@ function createApp(options = {}) {
   app.use((error, _req, res, _next) => {
     if (error.type === 'entity.too.large' || error.status === 413) {
       return res.status(413).json({ error: 'File too large, use a URL or smaller file' });
+    }
+    if (error.code === 'CLOUDINARY_UPLOAD_FAILED') {
+      console.error('Cloudinary upload failed:', error.cause || error);
+      const message = error.cause?.message || '';
+      const uploadLabel = error.uploadField === 'poster' ? 'poster image' : 'movie video';
+      if (error.http_code === 413 || /file.{0,30}(?:size|large)|too large|maximum.{0,20}size/i.test(message)) {
+        return res.status(413).json({ error: `This ${uploadLabel} exceeds the upload limit for the Cloudinary account. Use a smaller file or increase the account limit.` });
+      }
+      if (error.http_code === 499 || /timeout|timed out/i.test(message)) {
+        return res.status(504).json({ error: `The Cloudinary ${uploadLabel} upload timed out. Retry on a stable connection or use a smaller file.` });
+      }
+      return res.status(502).json({ error: `Cloudinary could not save the ${uploadLabel}. Check its credentials and account limits, then try again.` });
     }
     if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
       return res.status(413).json({ error: 'File too large, use a URL or smaller file' });

@@ -6,36 +6,52 @@ const { once } = require('node:events');
 const { test } = require('node:test');
 const { createApp, createHttpServer } = require('../index');
 
-function createTestCloudinary() {
+function createTestCloudinary({ chunkedError } = {}) {
   const assets = new Map();
   const destroyed = [];
   const uploads = [];
+  const chunkedUploads = [];
+  const createUploadStream = (options, respond, method) => {
+    const chunks = [];
+    const publicId = options.public_id;
+    return new Writable({
+      write(chunk, _encoding, done) {
+        chunks.push(Buffer.from(chunk));
+        done();
+      },
+      final(done) {
+        if (method === 'chunked' && chunkedError) {
+          respond(chunkedError);
+          done();
+          return;
+        }
+        const content = Buffer.concat(chunks);
+        const asset = { content, resourceType: options.resource_type };
+        assets.set(publicId, asset);
+        if (method === 'chunked') chunkedUploads.push({ publicId, ...asset, chunkSize: options.chunk_size, timeout: options.timeout });
+        uploads.push({ publicId, ...asset, method });
+        respond(null, {
+          secure_url: `https://cloudinary.test/${publicId}`,
+          bytes: content.length,
+          public_id: publicId,
+        });
+        done();
+      },
+    });
+  };
   return {
     assets,
     destroyed,
     uploads,
+    chunkedUploads,
     uploader: {
-      upload_stream(options, respond) {
-        const chunks = [];
-        const publicId = options.public_id;
-        return new Writable({
-          write(chunk, _encoding, done) {
-            chunks.push(Buffer.from(chunk));
-            done();
-          },
-          final(done) {
-            const content = Buffer.concat(chunks);
-            const asset = { content, resourceType: options.resource_type };
-            assets.set(publicId, asset);
-            uploads.push({ publicId, ...asset });
-            respond(null, {
-              secure_url: `https://cloudinary.test/${publicId}`,
-              bytes: content.length,
-              public_id: publicId,
-            });
-            done();
-          },
-        });
+      upload_stream(first, second) {
+        const options = typeof first === 'function' ? second : first;
+        const respond = typeof first === 'function' ? first : second;
+        return createUploadStream(options, respond, 'standard');
+      },
+      upload_chunked_stream(respond, options) {
+        return createUploadStream(options, respond, 'chunked');
       },
       destroy(publicId, _options, callback) {
         destroyed.push(publicId);
@@ -367,6 +383,12 @@ test('plain Admin form streams optional poster and video files to Cloudinary and
     assert.equal(testCloudinary.assets.get(movie.storageName).content.toString(), 'video bytes');
     assert.equal(testCloudinary.assets.get(movie.posterStorageName).content.toString(), 'poster image bytes');
     assert.equal(testCloudinary.uploads.length, 2);
+    assert.deepEqual(testCloudinary.chunkedUploads.map((upload) => ({
+      resourceType: upload.resourceType,
+      chunkSize: upload.chunkSize,
+      timeout: upload.timeout,
+    })), [{ resourceType: 'video', chunkSize: 20_000_000, timeout: 10 * 60 * 1000 }]);
+    assert.deepEqual(testCloudinary.uploads.map((upload) => upload.method).sort(), ['chunked', 'standard']);
     assert.deepEqual(testCloudinary.uploads.map((upload) => upload.resourceType).sort(), ['image', 'video']);
     assert.equal(jsonBinMovies[0].videoUrl, movie.videoUrl);
     assert.equal(jsonBinMovies[0].posterUrl, movie.posterUrl);
@@ -384,6 +406,44 @@ test('plain Admin form streams optional poster and video files to Cloudinary and
     assert.equal(deletion.status, 200);
     assert.equal(testCloudinary.assets.has(movie.storageName), false);
     assert.equal(testCloudinary.assets.has(movie.posterStorageName), false);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Admin upload gives a clear timeout response when a Cloudinary video upload fails', async () => {
+  const dataDir = await fs.mkdtemp(path.join(__dirname, '.kilo-test-'));
+  const testCloudinary = createTestCloudinary({
+    chunkedError: { message: 'Request Timeout', http_code: 499, name: 'TimeoutError' },
+  });
+  const server = createHttpServer(createApp({ dataDir, adminPassword: 'test-secret', cloudinary: testCloudinary }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const login = await fetch(`${baseUrl}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Connection: 'close' },
+      body: JSON.stringify({ password: 'test-secret' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const form = new FormData();
+    form.set('title', 'Timeout Test');
+    form.set('video', new Blob(['video bytes'], { type: 'video/mp4' }), 'video.mp4');
+    const response = await fetch(`${baseUrl}/admin/add`, {
+      method: 'POST',
+      headers: { Cookie: cookie, Connection: 'close' },
+      body: form,
+    });
+
+    assert.equal(response.status, 504);
+    assert.deepEqual(await response.json(), {
+      error: 'The Cloudinary movie video upload timed out. Retry on a stable connection or use a smaller file.',
+    });
+    assert.deepEqual(await (await fetch(`${baseUrl}/api/movies`, { headers: { Connection: 'close' } })).json(), []);
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
