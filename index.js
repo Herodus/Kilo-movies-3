@@ -4,6 +4,14 @@ const http = require('node:http');
 const path = require('node:path');
 const express = require('express');
 const multer = require('multer');
+const cloudinary = require('cloudinary').v2;
+const { CloudinaryStorage } = require('multer-storage-cloudinary');
+
+cloudinary.config({
+  cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+  api_key: process.env.CLOUDINARY_API_KEY,
+  api_secret: process.env.CLOUDINARY_API_SECRET,
+});
 
 const PORT = process.env.PORT || 3000;
 const DATA_DIR = process.env.KILO_DATA_DIR || path.join(__dirname, 'data');
@@ -34,26 +42,75 @@ function createApp(options = {}) {
   const adminPassword = options.adminPassword ?? process.env.ADMIN_PASSWORD ?? 'kezia123';
   const sessions = new Map();
 
-  fs.mkdirSync(uploadsDir, { recursive: true });
-  fs.mkdirSync(formUploadsDir, { recursive: true });
+  fs.mkdirSync(dataDir, { recursive: true });
 
-  function readMovies() {
+  async function readMovies() {
     try {
-      return JSON.parse(fs.readFileSync(databasePath, 'utf8'));
-    } catch (error) {
-      if (error.code === 'ENOENT') return [];
-      throw error;
+      const localMovies = JSON.parse(fs.readFileSync(databasePath, 'utf8'));
+      if (Array.isArray(localMovies) && localMovies.length > 0) return localMovies;
+    } catch {}
+
+    try {
+      if (!process.env.JSONBIN_BIN_ID || !process.env.JSONBIN_KEY) return [];
+      const response = await fetch(`https://api.jsonbin.io/v3/b/${process.env.JSONBIN_BIN_ID}/latest`, {
+        headers: { 'X-Master-Key': process.env.JSONBIN_KEY },
+      });
+      if (!response.ok) return [];
+      const result = await response.json();
+      const movies = Array.isArray(result.record) ? result.record : [];
+      fs.writeFileSync(databasePath, JSON.stringify(movies, null, 2));
+      return movies;
+    } catch {
+      return [];
     }
   }
 
-  function saveMovies(movies) {
+  async function saveMovies(movies) {
     const temporaryPath = `${databasePath}.${crypto.randomUUID()}.tmp`;
     fs.writeFileSync(temporaryPath, JSON.stringify(movies, null, 2));
     fs.renameSync(temporaryPath, databasePath);
+
+    try {
+      if (!process.env.JSONBIN_BIN_ID || !process.env.JSONBIN_KEY) return;
+      const response = await fetch(`https://api.jsonbin.io/v3/b/${process.env.JSONBIN_BIN_ID}`, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Master-Key': process.env.JSONBIN_KEY,
+        },
+        body: JSON.stringify(movies),
+      });
+      if (!response.ok) console.error(`JSONBin library update failed with HTTP ${response.status}.`);
+    } catch (error) {
+      console.error('JSONBin library update failed.', error);
+    }
   }
 
-  function findMovie(id) {
-    return readMovies().find((movie) => movie.id === id);
+  async function findMovie(id) {
+    return (await readMovies()).find((movie) => movie.id === id);
+  }
+
+  async function deleteCloudinaryAsset(publicId, resourceType) {
+    if (publicId) {
+      await cloudinary.uploader.destroy(publicId, { resource_type: resourceType }).catch(() => {});
+    }
+  }
+
+  async function removeUploadedFiles(files) {
+    await Promise.all(files.filter(Boolean).map((file) => deleteCloudinaryAsset(
+      file.filename,
+      file.fieldname === 'poster' ? 'image' : 'video',
+    )));
+  }
+
+  async function deleteStoredAsset(storageName, storageDirectory, resourceType) {
+    if (!storageName) return;
+    if (storageDirectory == null) {
+      await deleteCloudinaryAsset(storageName, resourceType);
+      return;
+    }
+    const directory = storageDirectory === 'uploads' ? formUploadsDir : uploadsDir;
+    fs.rmSync(path.join(directory, path.basename(storageName)), { force: true });
   }
 
   function isAdmin(req) {
@@ -72,46 +129,40 @@ function createApp(options = {}) {
     next();
   }
 
-  const upload = multer({
-    storage: multer.diskStorage({
-      destination: (_req, _file, callback) => callback(null, uploadsDir),
-      filename: (_req, file, callback) => {
-        const extension = path.extname(file.originalname).toLowerCase();
-        callback(null, `${crypto.randomUUID()}${extension}`);
-      },
+  const cloudinaryStorage = new CloudinaryStorage({
+    cloudinary,
+    params: async (_req, file) => ({
+      folder: file.fieldname === 'poster' ? 'kito-movies/posters' : 'kito-movies/videos',
+      resource_type: file.fieldname === 'poster' ? 'image' : 'video',
+      public_id: crypto.randomUUID(),
     }),
-    limits: { fileSize: 5 * 1024 * 1024 * 1024, files: 2 },
-    fileFilter: (_req, file, callback) => {
-      const extension = path.extname(file.originalname).toLowerCase();
-      if (file.fieldname === 'movie' && !ALLOWED_EXTENSIONS.has(extension)) {
-        return callback(new Error('Choose a video file such as MP4, MOV, WebM, or MKV.'));
-      }
-      if (file.fieldname === 'poster' && !POSTER_MIME_TYPES.has(extension)) {
-        return callback(new Error('Choose a poster image in JPG, JFIF, PNG, or WebP format.'));
-      }
-      if (!['movie', 'poster'].includes(file.fieldname)) {
-        return callback(new Error('Choose a video file and an optional poster image.'));
-      }
-      callback(null, true);
-    },
   });
-  const addMovieUpload = multer({
-    storage: multer.diskStorage({
-      destination: (_req, _file, callback) => callback(null, formUploadsDir),
-      filename: (_req, file, callback) => callback(null, `${crypto.randomUUID()}${path.extname(file.originalname).toLowerCase()}`),
-    }),
+  cloudinaryStorage._removeFile = (req, file, callback) => {
+    cloudinary.uploader.destroy(file.filename, {
+      invalidate: true,
+      resource_type: file.fieldname === 'poster' ? 'image' : 'video',
+    }, callback);
+  };
+  const fileFilter = (_req, file, callback) => {
+    const extension = path.extname(file.originalname).toLowerCase();
+    if (['movie', 'video'].includes(file.fieldname) && !ALLOWED_EXTENSIONS.has(extension)) {
+      return callback(new Error('Choose a video file such as MP4, MOV, WebM, or MKV.'));
+    }
+    if (file.fieldname === 'poster' && !POSTER_MIME_TYPES.has(extension)) {
+      return callback(new Error('Choose a poster image in JPG, JFIF, PNG, or WebP format.'));
+    }
+    if (!['movie', 'video', 'poster'].includes(file.fieldname)) {
+      return callback(new Error('Choose a video file and an optional poster image.'));
+    }
+    callback(null, true);
+  };
+  const uploadOptions = {
+    storage: cloudinaryStorage,
     limits: { fileSize: 5 * 1024 * 1024 * 1024, files: 2 },
-    fileFilter: (_req, file, callback) => {
-      const extension = path.extname(file.originalname).toLowerCase();
-      if (file.fieldname === 'video' && !ALLOWED_EXTENSIONS.has(extension)) {
-        return callback(new Error('Choose a video file such as MP4, MOV, WebM, or MKV.'));
-      }
-      if (file.fieldname === 'poster' && !POSTER_MIME_TYPES.has(extension)) {
-        return callback(new Error('Choose a poster image in JPG, JFIF, PNG, or WebP format.'));
-      }
-      callback(null, true);
-    },
-  });
+    fileFilter,
+  };
+  const upload = multer(uploadOptions);
+  const addMovieUpload = multer(uploadOptions);
 
   const app = express();
   app.disable('x-powered-by');
@@ -123,24 +174,24 @@ function createApp(options = {}) {
     },
   }));
 
-  app.get('/admin', (_req, res, next) => {
+  app.get('/admin', async (_req, res, next) => {
     try {
       const adminHtml = fs.readFileSync(path.join(__dirname, 'public', 'admin.html'), 'utf8');
-      res.type('html').send(adminHtml.replace('<!-- MOVIE_COUNT -->', `(${readMovies().length})`));
+      res.type('html').send(adminHtml.replace('<!-- MOVIE_COUNT -->', `(${(await readMovies()).length})`));
     } catch (error) {
       next(error);
     }
   });
 
-  app.post('/admin/add', requireAdmin, addMovieUpload.fields([{ name: 'poster', maxCount: 1 }, { name: 'video', maxCount: 1 }]), (req, res, next) => {
+  app.post('/admin/add', requireAdmin, addMovieUpload.fields([
+    { name: 'video', maxCount: 1 },
+    { name: 'movie', maxCount: 1 },
+    { name: 'poster', maxCount: 1 },
+  ]), async (req, res, next) => {
     console.log('GOT ADD', req.body);
-    const videoFile = req.files?.video?.[0];
+    const videoFile = req.files?.video?.[0] || req.files?.movie?.[0];
     const posterFile = req.files?.poster?.[0];
-    const removeUploads = () => {
-      for (const file of [videoFile, posterFile]) {
-        if (file) fs.rmSync(file.path, { force: true });
-      }
-    };
+    const uploadedFiles = Object.values(req.files || {}).flat();
     const readField = (name) => typeof req.body?.[name] === 'string' ? req.body[name].trim() : '';
     const title = readField('title');
     const description = readField('description');
@@ -158,20 +209,20 @@ function createApp(options = {}) {
         return null;
       }
     };
-    const posterUrl = posterFile ? `/uploads/${posterFile.filename}` : safeMediaUrl(posterUrlValue);
-    const videoUrl = videoFile ? `/uploads/${videoFile.filename}` : safeMediaUrl(videoUrlValue);
+    const posterUrl = posterFile ? posterFile.path : safeMediaUrl(posterUrlValue);
+    const videoUrl = videoFile ? videoFile.path : safeMediaUrl(videoUrlValue);
 
-    if (!title || title.length > 120 || description.length > 1000 || vjName.length > 80 || category.length > 60 || (posterUrlValue && !posterFile && !posterUrl) || (videoUrlValue && !videoFile && !videoUrl)) {
-      removeUploads();
+    if (!title || title.length > 120 || description.length > 1000 || vjName.length > 80 || category.length > 60 || (req.files?.video?.length && req.files?.movie?.length) || (posterUrlValue && !posterFile && !posterUrl) || (videoUrlValue && !videoFile && !videoUrl)) {
+      await removeUploadedFiles(uploadedFiles);
       return res.status(400).send('Enter a movie title, use valid media URLs, and keep text fields within their limits.');
     }
     if (posterFile && posterFile.size > MAX_POSTER_SIZE) {
-      removeUploads();
+      await removeUploadedFiles(uploadedFiles);
       return res.status(413).send('The poster image must be 10 MB or smaller.');
     }
 
     try {
-      const movies = readMovies();
+      const movies = await readMovies();
       const id = crypto.randomUUID();
       const videoUrlPath = videoUrl ? (videoUrl.startsWith('/') ? videoUrl : new URL(videoUrl).pathname) : null;
       const videoFileName = videoFile ? path.basename(videoFile.originalname) : (videoUrlPath ? path.basename(videoUrlPath) : null);
@@ -185,22 +236,22 @@ function createApp(options = {}) {
         year: '',
         fileName: videoFileName,
         storageName: videoFile?.filename || null,
-        storageDirectory: videoFile ? 'uploads' : null,
+        storageDirectory: null,
         mimeType: videoFile ? VIDEO_MIME_TYPES.get(path.extname(videoFile.originalname).toLowerCase()) : null,
         size: videoFile?.size || 0,
         videoUrl,
         posterStorageName: posterFile?.filename || null,
-        posterStorageDirectory: posterFile ? 'uploads' : null,
+        posterStorageDirectory: null,
         posterMimeType: posterFile ? POSTER_MIME_TYPES.get(path.extname(posterFile.originalname).toLowerCase()) : null,
         posterUrl: posterUrl || null,
         uploadedAt: new Date().toISOString(),
         comments: [],
       };
       movies.push(movie);
-      saveMovies(movies);
+      await saveMovies(movies);
       res.redirect('/admin');
     } catch (error) {
-      removeUploads();
+      await removeUploadedFiles(uploadedFiles);
       next(error);
     }
   });
@@ -232,36 +283,36 @@ function createApp(options = {}) {
     res.json({ isAdmin: false });
   });
 
-  app.get('/api/movies', (_req, res) => {
-    const movies = readMovies().sort((first, second) => second.uploadedAt.localeCompare(first.uploadedAt));
+  app.get('/api/movies', async (_req, res) => {
+    const movies = (await readMovies()).sort((first, second) => second.uploadedAt.localeCompare(first.uploadedAt));
     res.json(movies);
   });
 
-  app.post('/api/admin/movies', requireAdmin, upload.fields([{ name: 'movie', maxCount: 1 }, { name: 'poster', maxCount: 1 }]), (req, res, next) => {
-    const movieFile = req.files?.movie?.[0];
+  app.post('/api/admin/movies', requireAdmin, upload.fields([
+    { name: 'video', maxCount: 1 },
+    { name: 'movie', maxCount: 1 },
+    { name: 'poster', maxCount: 1 },
+  ]), async (req, res, next) => {
+    const movieFile = req.files?.movie?.[0] || req.files?.video?.[0];
     const posterFile = req.files?.poster?.[0];
-    const removeUploads = () => {
-      for (const file of [movieFile, posterFile]) {
-        if (file) fs.rmSync(file.path, { force: true });
-      }
-    };
+    const uploadedFiles = Object.values(req.files || {}).flat();
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
     const vjName = typeof req.body?.vjName === 'string' ? req.body.vjName.trim() || 'Not specified' : 'Not specified';
     const genre = typeof req.body?.genre === 'string' ? req.body.genre.trim() || 'Uncategorized' : 'Uncategorized';
     const description = typeof req.body?.description === 'string' ? req.body.description.trim() : '';
     const year = typeof req.body?.year === 'string' ? req.body.year.trim() : '';
 
-    if (!movieFile || !title || title.length > 120 || vjName.length > 80 || genre.length > 60 || description.length > 1000 || (year && !/^\d{4}$/.test(year))) {
-      removeUploads();
+    if (!movieFile || (req.files?.video?.length && req.files?.movie?.length) || !title || title.length > 120 || vjName.length > 80 || genre.length > 60 || description.length > 1000 || (year && !/^\d{4}$/.test(year))) {
+      await removeUploadedFiles(uploadedFiles);
       return res.status(400).json({ error: 'Add a video and movie title. Check the other field lengths and year.' });
     }
     if (posterFile && posterFile.size > MAX_POSTER_SIZE) {
-      removeUploads();
+      await removeUploadedFiles(uploadedFiles);
       return res.status(413).json({ error: 'The poster image must be 10 MB or smaller.' });
     }
 
     try {
-      const movies = readMovies();
+      const movies = await readMovies();
       const id = crypto.randomUUID();
       const movie = {
         id,
@@ -272,48 +323,46 @@ function createApp(options = {}) {
         year,
         fileName: path.basename(movieFile.originalname),
         storageName: movieFile.filename,
-        storageDirectory: 'movies',
+        storageDirectory: null,
         mimeType: VIDEO_MIME_TYPES.get(path.extname(movieFile.originalname).toLowerCase()),
         size: movieFile.size,
         posterStorageName: posterFile?.filename || null,
-        posterStorageDirectory: posterFile ? 'movies' : null,
+        posterStorageDirectory: null,
         posterMimeType: posterFile ? POSTER_MIME_TYPES.get(path.extname(posterFile.originalname).toLowerCase()) : null,
-        posterUrl: posterFile ? `/api/movies/${id}/poster` : null,
+        videoUrl: movieFile.path,
+        posterUrl: posterFile?.path || null,
         uploadedAt: new Date().toISOString(),
         comments: [],
       };
       movies.push(movie);
-      saveMovies(movies);
+      await saveMovies(movies);
       res.status(201).json(movie);
     } catch (error) {
-      removeUploads();
+      await removeUploadedFiles(uploadedFiles);
       next(error);
     }
   });
 
-  app.patch('/api/admin/movies/:id', requireAdmin, upload.single('poster'), (req, res, next) => {
+  app.patch('/api/admin/movies/:id', requireAdmin, upload.single('poster'), async (req, res, next) => {
     const posterFile = req.file;
-    const removePosterUpload = () => {
-      if (posterFile) fs.rmSync(posterFile.path, { force: true });
-    };
     const title = typeof req.body?.title === 'string' ? req.body.title.trim() : '';
     const vjName = typeof req.body?.vjName === 'string' ? req.body.vjName.trim() : '';
     const description = typeof req.body?.description === 'string' ? req.body.description.trim() : null;
 
     if (!title || title.length > 120 || !vjName || vjName.length > 80 || (description !== null && description.length > 1000)) {
-      removePosterUpload();
+      await removeUploadedFiles([posterFile]);
       return res.status(400).json({ error: 'Add a movie title and VJ name, and keep the description within 1,000 characters.' });
     }
     if (posterFile && posterFile.size > MAX_POSTER_SIZE) {
-      removePosterUpload();
+      await removeUploadedFiles([posterFile]);
       return res.status(413).json({ error: 'The poster image must be 10 MB or smaller.' });
     }
 
     try {
-      const movies = readMovies();
+      const movies = await readMovies();
       const movie = movies.find((entry) => entry.id === req.params.id);
       if (!movie) {
-        removePosterUpload();
+        await removeUploadedFiles([posterFile]);
         return res.status(404).json({ error: 'Movie not found.' });
       }
 
@@ -324,66 +373,55 @@ function createApp(options = {}) {
       if (description !== null) movie.description = description;
       if (posterFile) {
         movie.posterStorageName = posterFile.filename;
-        movie.posterStorageDirectory = 'movies';
+        movie.posterStorageDirectory = null;
         movie.posterMimeType = POSTER_MIME_TYPES.get(path.extname(posterFile.originalname).toLowerCase());
-        movie.posterUrl = `/api/movies/${movie.id}/poster?v=${Date.now()}`;
+        movie.posterUrl = posterFile.path;
       }
-      saveMovies(movies);
-      if (posterFile && oldPosterStorageName) {
-        try {
-          const oldPosterDir = oldPosterStorageDirectory === 'uploads' ? formUploadsDir : uploadsDir;
-          fs.rmSync(path.join(oldPosterDir, path.basename(oldPosterStorageName)), { force: true });
-        } catch (error) {
-          console.error(error);
-        }
-      }
+      await saveMovies(movies);
+      if (posterFile && oldPosterStorageName) await deleteStoredAsset(oldPosterStorageName, oldPosterStorageDirectory, 'image');
       res.json(movie);
     } catch (error) {
-      removePosterUpload();
+      await removeUploadedFiles([posterFile]);
       next(error);
     }
   });
 
-  app.delete('/api/admin/movies/:id', requireAdmin, (req, res, next) => {
+  app.delete('/api/admin/movies/:id', requireAdmin, async (req, res, next) => {
     try {
-      const movies = readMovies();
+      const movies = await readMovies();
       const movieIndex = movies.findIndex((entry) => entry.id === req.params.id);
       if (movieIndex === -1) return res.status(404).json({ error: 'Movie not found.' });
 
       const [movie] = movies.splice(movieIndex, 1);
-      saveMovies(movies);
-      if (movie.storageName) {
-        const movieDir = movie.storageDirectory === 'uploads' ? formUploadsDir : uploadsDir;
-        fs.rmSync(path.join(movieDir, path.basename(movie.storageName)), { force: true });
-      }
-      if (movie.posterStorageName) {
-        const posterDir = movie.posterStorageDirectory === 'uploads' ? formUploadsDir : uploadsDir;
-        fs.rmSync(path.join(posterDir, path.basename(movie.posterStorageName)), { force: true });
-      }
+      await saveMovies(movies);
+      await deleteStoredAsset(movie.storageName, movie.storageDirectory, 'video');
+      await deleteStoredAsset(movie.posterStorageName, movie.posterStorageDirectory, 'image');
       res.json({ deleted: true });
     } catch (error) {
       next(error);
     }
   });
 
-  app.delete('/api/admin/movies/:id/comments/:commentId', requireAdmin, (req, res, next) => {
+  app.delete('/api/admin/movies/:id/comments/:commentId', requireAdmin, async (req, res, next) => {
     try {
-      const movies = readMovies();
+      const movies = await readMovies();
       const movie = movies.find((entry) => entry.id === req.params.id);
       if (!movie) return res.status(404).json({ error: 'Movie not found.' });
       const commentIndex = movie.comments.findIndex((comment) => comment.id === req.params.commentId);
       if (commentIndex === -1) return res.status(404).json({ error: 'Comment not found.' });
       movie.comments.splice(commentIndex, 1);
-      saveMovies(movies);
+      await saveMovies(movies);
       res.json({ deleted: true });
     } catch (error) {
       next(error);
     }
   });
 
-  app.get('/api/movies/:id/poster', (req, res, next) => {
-    const movie = findMovie(req.params.id);
-    if (!movie?.posterStorageName) return res.status(404).json({ error: 'Movie poster not found.' });
+  app.get('/api/movies/:id/poster', async (req, res, next) => {
+    const movie = await findMovie(req.params.id);
+    if (!movie) return res.status(404).json({ error: 'Movie poster not found.' });
+    if (movie.posterUrl?.startsWith('http')) return res.redirect(movie.posterUrl);
+    if (!movie.posterStorageName) return res.status(404).json({ error: 'Movie poster not found.' });
     const posterDir = movie.posterStorageDirectory === 'uploads' ? formUploadsDir : uploadsDir;
     res.type(movie.posterMimeType);
     res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -392,26 +430,30 @@ function createApp(options = {}) {
     });
   });
 
-  app.post('/api/movies/:id/comments', (req, res) => {
+  app.post('/api/movies/:id/comments', async (req, res, next) => {
     const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
     const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
     if (!name || name.length > 40 || !text || text.length > 1000) {
       return res.status(400).json({ error: 'Enter a name (up to 40 characters) and a comment (up to 1,000 characters).' });
     }
 
-    const movies = readMovies();
-    const movie = movies.find((entry) => entry.id === req.params.id);
-    if (!movie) return res.status(404).json({ error: 'Movie not found.' });
-    const comment = { id: crypto.randomUUID(), name, text, createdAt: new Date().toISOString() };
-    movie.comments.push(comment);
-    saveMovies(movies);
-    res.status(201).json(comment);
+    try {
+      const movies = await readMovies();
+      const movie = movies.find((entry) => entry.id === req.params.id);
+      if (!movie) return res.status(404).json({ error: 'Movie not found.' });
+      const comment = { id: crypto.randomUUID(), name, text, createdAt: new Date().toISOString() };
+      movie.comments.push(comment);
+      await saveMovies(movies);
+      res.status(201).json(comment);
+    } catch (error) {
+      next(error);
+    }
   });
 
-  app.get('/api/movies/:id/watch', (req, res, next) => {
-    const movie = findMovie(req.params.id);
+  app.get('/api/movies/:id/watch', async (req, res, next) => {
+    const movie = await findMovie(req.params.id);
     if (!movie) return res.status(404).json({ error: 'Movie not found.' });
-    if (movie.videoUrl) return res.redirect(movie.videoUrl);
+    if (movie.videoUrl?.startsWith('http')) return res.redirect(movie.videoUrl);
     if (!movie.storageName) return res.status(404).json({ error: 'Movie video not found.' });
     const movieDir = movie.storageDirectory === 'uploads' ? formUploadsDir : uploadsDir;
     res.type(movie.mimeType);
@@ -420,10 +462,10 @@ function createApp(options = {}) {
     });
   });
 
-  app.get('/api/movies/:id/download', (req, res, next) => {
-    const movie = findMovie(req.params.id);
+  app.get('/api/movies/:id/download', async (req, res, next) => {
+    const movie = await findMovie(req.params.id);
     if (!movie) return res.status(404).json({ error: 'Movie not found.' });
-    if (movie.videoUrl) return res.redirect(movie.videoUrl);
+    if (movie.videoUrl?.startsWith('http')) return res.redirect(movie.videoUrl);
     if (!movie.storageName) return res.status(404).json({ error: 'Movie video not found.' });
     const movieDir = movie.storageDirectory === 'uploads' ? formUploadsDir : uploadsDir;
     res.download(path.join(movieDir, movie.storageName), movie.fileName, (error) => {
