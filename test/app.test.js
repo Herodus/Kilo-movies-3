@@ -1,76 +1,56 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { Writable } = require('node:stream');
 const { once } = require('node:events');
 const { test } = require('node:test');
 const { createApp, createHttpServer } = require('../index');
 
-function createTestCloudinary({ chunkedError } = {}) {
+function createTestR2({ uploadError } = {}) {
   const assets = new Map();
-  const destroyed = [];
+  const deleted = [];
   const uploads = [];
-  const chunkedUploads = [];
-  const createUploadStream = (options, respond, method) => {
-    const chunks = [];
-    const publicId = options.public_id;
-    return new Writable({
-      write(chunk, _encoding, done) {
-        chunks.push(Buffer.from(chunk));
-        done();
-      },
-      final(done) {
-        if (method === 'chunked' && chunkedError) {
-          respond(chunkedError);
-          done();
-          return;
-        }
-        const content = Buffer.concat(chunks);
-        const asset = { content, resourceType: options.resource_type };
-        assets.set(publicId, asset);
-        if (method === 'chunked') chunkedUploads.push({ publicId, ...asset, chunkSize: options.chunk_size, timeout: options.timeout });
-        uploads.push({ publicId, ...asset, method });
-        respond(null, {
-          secure_url: `https://cloudinary.test/${publicId}`,
-          bytes: content.length,
-          public_id: publicId,
-        });
-        done();
-      },
-    });
-  };
   return {
     assets,
-    destroyed,
+    deleted,
     uploads,
-    chunkedUploads,
-    uploader: {
-      upload_stream(options, respond) {
-        if (typeof respond !== 'function') throw new TypeError('callback is not a function');
-        return createUploadStream(options, respond, 'standard');
+    appOptions: {
+      r2Client: {
+        async send(command) {
+          const { Key } = command.input;
+          deleted.push(Key);
+          assets.delete(Key);
+          return {};
+        },
       },
-      upload_chunked_stream(options, respond) {
-        if (typeof respond !== 'function') throw new TypeError('callback is not a function');
-        return createUploadStream(options, respond, 'chunked');
-      },
-      destroy(publicId, _options, callback) {
-        destroyed.push(publicId);
-        assets.delete(publicId);
-        const result = { result: 'ok' };
-        if (callback) {
-          callback(null, result);
-          return;
+      r2Bucket: 'test-bucket',
+      r2PublicBaseUrl: 'https://r2.test',
+      r2UploadFactory: ({ params, queueSize, partSize, leavePartsOnError }) => ({
+        async done() {
+          if (uploadError) throw uploadError;
+          const chunks = [];
+          for await (const chunk of params.Body) chunks.push(Buffer.from(chunk));
+          const content = Buffer.concat(chunks);
+          assets.set(params.Key, { content, contentType: params.ContentType });
+          uploads.push({
+            key: params.Key,
+            bucket: params.Bucket,
+            content,
+            contentType: params.ContentType,
+            queueSize,
+            partSize,
+            leavePartsOnError,
+          });
+          return { Bucket: params.Bucket, Key: params.Key };
         }
-        return Promise.resolve(result);
-      },
+      }),
     },
   };
 }
 
 test('admin can publish a persistent movie that hosts can watch, download, and comment on', async () => {
   const dataDir = await fs.mkdtemp(path.join(__dirname, '.kilo-test-'));
-  const testCloudinary = createTestCloudinary();
-  const server = createHttpServer(createApp({ dataDir, adminPassword: 'test-secret', cloudinary: testCloudinary }));
+  const testR2 = createTestR2();
+  const server = createHttpServer(createApp({ dataDir, adminPassword: 'test-secret', ...testR2.appOptions }));
   assert.equal(server.requestTimeout, 6 * 60 * 60 * 1000);
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
@@ -154,7 +134,7 @@ test('admin can publish a persistent movie that hosts can watch, download, and c
     assert.equal(movie.vjName, 'VJ Kilo');
     assert.ok(movie.posterUrl);
 
-    assert.equal(testCloudinary.assets.get(movie.posterStorageName).content.toString(), 'sample poster bytes');
+    assert.equal(testR2.assets.get(movie.posterStorageName).content.toString(), 'sample poster bytes');
     const poster = await fetch(`${baseUrl}/api/movies/${movie.id}/poster`, { ...fetchOptions, redirect: 'manual' });
     assert.equal(poster.status, 302);
     assert.equal(poster.headers.get('location'), movie.posterUrl);
@@ -162,7 +142,7 @@ test('admin can publish a persistent movie that hosts can watch, download, and c
     const unauthorizedDelete = await fetch(`${baseUrl}/api/admin/movies/${movie.id}`, { ...fetchOptions, method: 'DELETE' });
     assert.equal(unauthorizedDelete.status, 401);
 
-    assert.equal(testCloudinary.assets.get(movie.storageName).content.toString(), 'sample video bytes');
+    assert.equal(testR2.assets.get(movie.storageName).content.toString(), 'sample video bytes');
     const watch = await fetch(`${baseUrl}/api/movies/${movie.id}/watch`, { ...fetchOptions, redirect: 'manual' });
     assert.equal(watch.status, 302);
     assert.equal(watch.headers.get('location'), movie.videoUrl);
@@ -211,10 +191,10 @@ test('admin can publish a persistent movie that hosts can watch, download, and c
     assert.equal(updatedMovie.vjName, 'VJ Updated');
     assert.equal(updatedMovie.description, 'Updated movie synopsis.');
     assert.notEqual(updatedMovie.posterStorageName, movie.posterStorageName);
-    assert.match(updatedMovie.posterUrl, /^https:\/\/cloudinary\.test\//);
+    assert.match(updatedMovie.posterUrl, /^https:\/\/r2\.test\//);
     assert.equal(updatedMovie.comments[0].text, 'Great VJ commentary!');
-    assert.equal(testCloudinary.assets.get(updatedMovie.posterStorageName).content.toString(), 'replacement poster bytes');
-    assert.equal(testCloudinary.assets.has(movie.posterStorageName), false);
+    assert.equal(testR2.assets.get(updatedMovie.posterStorageName).content.toString(), 'replacement poster bytes');
+    assert.equal(testR2.assets.has(movie.posterStorageName), false);
     assert.equal(JSON.parse(await fs.readFile(path.join(dataDir, 'movies.json'), 'utf8'))[0].title, 'The Updated Sample Movie');
 
     const commentDeletion = await fetch(`${baseUrl}/api/admin/movies/${movie.id}/comments/${commentRecord.id}`, {
@@ -230,8 +210,8 @@ test('admin can publish a persistent movie that hosts can watch, download, and c
     assert.equal(deletion.status, 200);
     assert.deepEqual(await deletion.json(), { deleted: true });
     assert.deepEqual(await (await fetch(`${baseUrl}/api/movies`, fetchOptions)).json(), []);
-    assert.equal(testCloudinary.assets.has(movie.storageName), false);
-    assert.equal(testCloudinary.assets.has(updatedMovie.posterStorageName), false);
+    assert.equal(testR2.assets.has(movie.storageName), false);
+    assert.equal(testR2.assets.has(updatedMovie.posterStorageName), false);
 
     const logout = await fetch(`${baseUrl}/api/admin/logout`, { ...fetchOptions, method: 'POST', headers: { ...fetchOptions.headers, Cookie: cookie } });
     assert.equal(logout.status, 200);
@@ -251,8 +231,8 @@ test('admin can publish a persistent movie that hosts can watch, download, and c
 
 test('admin can upload a movie without specifying a VJ name', async () => {
   const dataDir = await fs.mkdtemp(path.join(__dirname, '.kilo-test-'));
-  const testCloudinary = createTestCloudinary();
-  const server = createHttpServer(createApp({ dataDir, adminPassword: 'test-secret', cloudinary: testCloudinary }));
+  const testR2 = createTestR2();
+  const server = createHttpServer(createApp({ dataDir, adminPassword: 'test-secret', ...testR2.appOptions }));
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -279,7 +259,7 @@ test('admin can upload a movie without specifying a VJ name', async () => {
     assert.equal(movie.title, 'Movie Without VJ');
     assert.equal(movie.vjName, 'Not specified');
     assert.equal(movie.description, 'A movie description.');
-    assert.equal(testCloudinary.assets.get(movie.storageName).content.toString(), 'sample MP4 bytes');
+    assert.equal(testR2.assets.get(movie.storageName).content.toString(), 'sample MP4 bytes');
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
@@ -338,9 +318,9 @@ test('plain Admin form adds URL-only movies and preserves the real count after r
   }
 });
 
-test('plain Admin form streams optional poster and video files to Cloudinary and stores URLs only', async () => {
+test('plain Admin form streams optional poster and video files to R2 and stores URLs only', async () => {
   const dataDir = await fs.mkdtemp(path.join(__dirname, '.kilo-test-'));
-  const testCloudinary = createTestCloudinary();
+  const testR2 = createTestR2();
   let jsonBinMovies;
   const jsonBinFetch = async (_url, request = {}) => {
     if (request.method === 'PUT') jsonBinMovies = JSON.parse(request.body);
@@ -349,7 +329,7 @@ test('plain Admin form streams optional poster and video files to Cloudinary and
   const server = createHttpServer(createApp({
     dataDir,
     adminPassword: 'test-secret',
-    cloudinary: testCloudinary,
+    ...testR2.appOptions,
     jsonBinBinId: 'test-bin',
     jsonBinKey: 'test-key',
     jsonBinFetch,
@@ -378,18 +358,23 @@ test('plain Admin form streams optional poster and video files to Cloudinary and
     });
     assert.equal(response.status, 302);
     const [movie] = JSON.parse(await fs.readFile(path.join(dataDir, 'movies.json'), 'utf8'));
-    assert.match(movie.videoUrl, /^https:\/\/cloudinary\.test\//);
-    assert.match(movie.posterUrl, /^https:\/\/cloudinary\.test\//);
-    assert.equal(testCloudinary.assets.get(movie.storageName).content.toString(), 'video bytes');
-    assert.equal(testCloudinary.assets.get(movie.posterStorageName).content.toString(), 'poster image bytes');
-    assert.equal(testCloudinary.uploads.length, 2);
-    assert.deepEqual(testCloudinary.chunkedUploads.map((upload) => ({
-      resourceType: upload.resourceType,
-      chunkSize: upload.chunkSize,
-      timeout: upload.timeout,
-    })), [{ resourceType: 'video', chunkSize: 20_000_000, timeout: 10 * 60 * 1000 }]);
-    assert.deepEqual(testCloudinary.uploads.map((upload) => upload.method).sort(), ['chunked', 'standard']);
-    assert.deepEqual(testCloudinary.uploads.map((upload) => upload.resourceType).sort(), ['image', 'video']);
+    assert.match(movie.videoUrl, /^https:\/\/r2\.test\/videos\//);
+    assert.match(movie.posterUrl, /^https:\/\/r2\.test\/posters\//);
+    assert.equal(movie.storageDirectory, 'r2');
+    assert.equal(movie.posterStorageDirectory, 'r2');
+    assert.equal(testR2.assets.get(movie.storageName).content.toString(), 'video bytes');
+    assert.equal(testR2.assets.get(movie.posterStorageName).content.toString(), 'poster image bytes');
+    assert.equal(testR2.uploads.length, 2);
+    assert.deepEqual(testR2.uploads.map((upload) => ({
+      bucket: upload.bucket,
+      contentType: upload.contentType,
+      queueSize: upload.queueSize,
+      partSize: upload.partSize,
+      leavePartsOnError: upload.leavePartsOnError,
+    })).sort((a, b) => a.contentType.localeCompare(b.contentType)), [
+      { bucket: 'test-bucket', contentType: 'image/jpeg', queueSize: 2, partSize: 32 * 1024 * 1024, leavePartsOnError: false },
+      { bucket: 'test-bucket', contentType: 'video/mp4', queueSize: 2, partSize: 32 * 1024 * 1024, leavePartsOnError: false },
+    ]);
     assert.equal(jsonBinMovies[0].videoUrl, movie.videoUrl);
     assert.equal(jsonBinMovies[0].posterUrl, movie.posterUrl);
     assert.doesNotMatch(JSON.stringify(jsonBinMovies), /poster image bytes|video bytes|base64/i);
@@ -404,8 +389,8 @@ test('plain Admin form streams optional poster and video files to Cloudinary and
       headers: { Cookie: cookie, Connection: 'close' },
     });
     assert.equal(deletion.status, 200);
-    assert.equal(testCloudinary.assets.has(movie.storageName), false);
-    assert.equal(testCloudinary.assets.has(movie.posterStorageName), false);
+    assert.equal(testR2.assets.has(movie.storageName), false);
+    assert.equal(testR2.assets.has(movie.posterStorageName), false);
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
@@ -413,12 +398,10 @@ test('plain Admin form streams optional poster and video files to Cloudinary and
   }
 });
 
-test('Admin upload gives a clear timeout response when a Cloudinary video upload fails', async () => {
+test('Admin upload gives a clear timeout response when an R2 video upload fails', async () => {
   const dataDir = await fs.mkdtemp(path.join(__dirname, '.kilo-test-'));
-  const testCloudinary = createTestCloudinary({
-    chunkedError: { message: 'Request Timeout', http_code: 499, name: 'TimeoutError' },
-  });
-  const server = createHttpServer(createApp({ dataDir, adminPassword: 'test-secret', cloudinary: testCloudinary }));
+  const testR2 = createTestR2({ uploadError: Object.assign(new Error('Request Timeout'), { name: 'TimeoutError' }) });
+  const server = createHttpServer(createApp({ dataDir, adminPassword: 'test-secret', ...testR2.appOptions }));
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -441,7 +424,7 @@ test('Admin upload gives a clear timeout response when a Cloudinary video upload
 
     assert.equal(response.status, 504);
     assert.deepEqual(await response.json(), {
-      error: 'The Cloudinary movie video upload timed out. Retry on a stable connection or use a smaller file.',
+      error: 'The Cloudflare R2 movie video upload timed out. Retry on a stable connection.',
     });
     assert.deepEqual(await (await fetch(`${baseUrl}/api/movies`, { headers: { Connection: 'close' } })).json(), []);
   } finally {
@@ -451,12 +434,10 @@ test('Admin upload gives a clear timeout response when a Cloudinary video upload
   }
 });
 
-test('Admin upload handles Cloudinary 413 responses without crashing the server', async () => {
+test('Admin upload reports R2 storage failures without crashing the server', async () => {
   const dataDir = await fs.mkdtemp(path.join(__dirname, '.kilo-test-'));
-  const testCloudinary = createTestCloudinary({
-    chunkedError: { message: 'Server returned unexpected status code - 413', http_code: 413, name: 'UnexpectedResponse' },
-  });
-  const server = createHttpServer(createApp({ dataDir, adminPassword: 'test-secret', cloudinary: testCloudinary }));
+  const testR2 = createTestR2({ uploadError: new Error('R2 service unavailable') });
+  const server = createHttpServer(createApp({ dataDir, adminPassword: 'test-secret', ...testR2.appOptions }));
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
@@ -477,9 +458,9 @@ test('Admin upload handles Cloudinary 413 responses without crashing the server'
       body: form,
     });
 
-    assert.equal(response.status, 413);
+    assert.equal(response.status, 502);
     assert.deepEqual(await response.json(), {
-      error: 'This movie video exceeds the upload limit for the Cloudinary account. Use a smaller file or increase the account limit.',
+      error: 'Cloudflare R2 could not save the movie video. Check the R2 credentials, bucket, and public URL configuration, then retry.',
     });
     assert.deepEqual(await (await fetch(`${baseUrl}/api/movies`, { headers: { Connection: 'close' } })).json(), []);
   } finally {
@@ -489,13 +470,51 @@ test('Admin upload handles Cloudinary 413 responses without crashing the server'
   }
 });
 
-test('JSON body limit is increased and oversized requests receive a clear message', async () => {
+test('Admin upload clearly reports when the R2 public bucket is not configured', async () => {
   const dataDir = await fs.mkdtemp(path.join(__dirname, '.kilo-test-'));
-  const testCloudinary = createTestCloudinary();
   const server = createHttpServer(createApp({
     dataDir,
     adminPassword: 'test-secret',
-    cloudinary: testCloudinary,
+    r2Client: { send: async () => ({}) },
+    r2Bucket: 'test-bucket',
+    r2PublicBaseUrl: '',
+  }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const login = await fetch(`${baseUrl}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Connection: 'close' },
+      body: JSON.stringify({ password: 'test-secret' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const form = new FormData();
+    form.set('title', 'Missing R2 Setup');
+    form.set('video', new Blob(['video bytes'], { type: 'video/mp4' }), 'video.mp4');
+    const response = await fetch(`${baseUrl}/admin/add`, {
+      method: 'POST',
+      headers: { Cookie: cookie, Connection: 'close' },
+      body: form,
+    });
+
+    assert.equal(response.status, 503);
+    assert.match((await response.json()).error, /Cloudflare R2 is not configured/);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('JSON body limit is increased and oversized requests receive a clear message', async () => {
+  const dataDir = await fs.mkdtemp(path.join(__dirname, '.kilo-test-'));
+  const testR2 = createTestR2();
+  const server = createHttpServer(createApp({
+    dataDir,
+    adminPassword: 'test-secret',
+    ...testR2.appOptions,
     uploadFileSizeLimit: 32,
   }));
   server.listen(0, '127.0.0.1');

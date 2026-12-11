@@ -4,8 +4,9 @@ const http = require('node:http');
 const path = require('node:path');
 const express = require('express');
 const multer = require('multer');
+const { DeleteObjectCommand, S3Client } = require('@aws-sdk/client-s3');
+const { Upload } = require('@aws-sdk/lib-storage');
 const cloudinary = require('cloudinary').v2;
-const { CloudinaryStorage } = require('multer-storage-cloudinary');
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
@@ -41,6 +42,20 @@ function createApp(options = {}) {
   const databasePath = path.join(dataDir, 'movies.json');
   const adminPassword = options.adminPassword ?? process.env.ADMIN_PASSWORD ?? 'kezia123';
   const mediaCloudinary = options.cloudinary || cloudinary;
+  const r2AccountId = options.r2AccountId ?? process.env.CLOUDFLARE_ACCOUNT_ID;
+  const r2AccessKeyId = options.r2AccessKeyId ?? process.env.R2_ACCESS_KEY_ID;
+  const r2SecretAccessKey = options.r2SecretAccessKey ?? process.env.R2_SECRET_ACCESS_KEY;
+  const r2Bucket = options.r2Bucket ?? process.env.R2_BUCKET_NAME;
+  const r2PublicBaseUrl = (options.r2PublicBaseUrl ?? process.env.R2_PUBLIC_BASE_URL ?? '').replace(/\/+$/, '');
+  const r2Client = options.r2Client || (r2AccountId && r2AccessKeyId && r2SecretAccessKey
+    ? new S3Client({
+      region: 'auto',
+      endpoint: `https://${r2AccountId}.r2.cloudflarestorage.com`,
+      credentials: { accessKeyId: r2AccessKeyId, secretAccessKey: r2SecretAccessKey },
+    })
+    : null);
+  const r2UploadFactory = options.r2UploadFactory || ((uploadOptions) => new Upload(uploadOptions));
+  const r2PartSize = options.r2PartSize ?? 32 * 1024 * 1024;
   const jsonBinBinId = options.jsonBinBinId ?? process.env.JSONBIN_BIN_ID;
   const jsonBinKey = options.jsonBinKey ?? process.env.JSONBIN_KEY;
   const jsonBinFetch = options.jsonBinFetch || globalThis.fetch;
@@ -130,6 +145,15 @@ function createApp(options = {}) {
     return (await readMovies()).find((movie) => movie.id === id);
   }
 
+  function r2AssetUrl(key) {
+    return `${r2PublicBaseUrl}/${key.split('/').map(encodeURIComponent).join('/')}`;
+  }
+
+  async function deleteR2Asset(key) {
+    if (!key || !r2Client || !r2Bucket) return;
+    await r2Client.send(new DeleteObjectCommand({ Bucket: r2Bucket, Key: key }));
+  }
+
   async function deleteCloudinaryAsset(publicId, resourceType) {
     if (publicId) {
       await mediaCloudinary.uploader.destroy(publicId, { resource_type: resourceType }).catch(() => {});
@@ -137,14 +161,19 @@ function createApp(options = {}) {
   }
 
   async function removeUploadedFiles(files) {
-    await Promise.all(files.filter(Boolean).map((file) => deleteCloudinaryAsset(
+    await Promise.all(files.filter(Boolean).map((file) => deleteStoredAsset(
       file.filename,
+      file.storageDirectory,
       file.fieldname === 'poster' ? 'image' : 'video',
-    )));
+    ).catch(() => {})));
   }
 
   async function deleteStoredAsset(storageName, storageDirectory, resourceType) {
     if (!storageName) return;
+    if (storageDirectory === 'r2') {
+      await deleteR2Asset(storageName);
+      return;
+    }
     if (storageDirectory == null) {
       await deleteCloudinaryAsset(storageName, resourceType);
       return;
@@ -169,61 +198,56 @@ function createApp(options = {}) {
     next();
   }
 
-  const cloudinaryStorage = new CloudinaryStorage({
-    cloudinary: mediaCloudinary,
-    params: async (_req, file) => ({
-      folder: file.fieldname === 'poster' ? 'kito-movies/posters' : 'kito-movies/videos',
-      resource_type: file.fieldname === 'poster' ? 'image' : 'video',
-      public_id: crypto.randomUUID(),
-    }),
-  });
-  cloudinaryStorage.upload = (uploadOptions, file) => new Promise((resolve, reject) => {
-    let cloudinaryStream;
-    let settled = false;
-    const rejectUpload = (cause) => {
-      if (settled) return;
-      settled = true;
-      file.stream.unpipe(cloudinaryStream);
-      if (cloudinaryStream && !cloudinaryStream.destroyed) cloudinaryStream.destroy();
-      const error = new Error('Cloudinary upload failed.');
-      error.code = 'CLOUDINARY_UPLOAD_FAILED';
-      error.http_code = cause?.http_code;
-      error.uploadField = file.fieldname;
-      error.cause = cause;
-      reject(error);
-    };
-    const completeUpload = (error, result) => {
-      if (error) return rejectUpload(error);
-      if (!result?.secure_url || !result?.public_id) {
-        return rejectUpload(new Error('Cloudinary returned an incomplete upload response.'));
+  const r2Storage = {
+    _handleFile(_req, file, callback) {
+      if (!r2Client || !r2Bucket || !r2PublicBaseUrl) {
+        const error = new Error('Cloudflare R2 is not configured. Set CLOUDFLARE_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, R2_BUCKET_NAME, and R2_PUBLIC_BASE_URL.');
+        error.code = 'R2_NOT_CONFIGURED';
+        callback(error);
+        return;
       }
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
 
-    try {
-      if (file.fieldname === 'poster') {
-        cloudinaryStream = mediaCloudinary.uploader.upload_stream(uploadOptions, completeUpload);
-      } else {
-        cloudinaryStream = mediaCloudinary.uploader.upload_chunked_stream({
-          ...uploadOptions,
-          chunk_size: options.cloudinaryChunkSize ?? 20_000_000,
-          timeout: options.cloudinaryUploadTimeoutMs ?? 10 * 60 * 1000,
-        }, completeUpload);
+      const key = `${file.fieldname === 'poster' ? 'posters' : 'videos'}/${crypto.randomUUID()}${path.extname(file.originalname).toLowerCase()}`;
+      let size = 0;
+      file.stream.on('data', (chunk) => { size += chunk.length; });
+
+      try {
+        const upload = r2UploadFactory({
+          client: r2Client,
+          params: {
+            Bucket: r2Bucket,
+            Key: key,
+            Body: file.stream,
+            ContentType: file.mimetype,
+            CacheControl: 'public, max-age=31536000, immutable',
+          },
+          queueSize: options.r2QueueSize ?? 2,
+          partSize: r2PartSize,
+          leavePartsOnError: false,
+        });
+        upload.done().then(() => callback(null, {
+          filename: key,
+          path: r2AssetUrl(key),
+          size,
+          storageDirectory: 'r2',
+        }), (cause) => {
+          const error = new Error('Cloudflare R2 upload failed.');
+          error.code = 'R2_UPLOAD_FAILED';
+          error.cause = cause;
+          error.uploadField = file.fieldname;
+          callback(error);
+        });
+      } catch (cause) {
+        const error = new Error('Cloudflare R2 upload failed.');
+        error.code = 'R2_UPLOAD_FAILED';
+        error.cause = cause;
+        error.uploadField = file.fieldname;
+        callback(error);
       }
-      file.stream.once('error', rejectUpload);
-      cloudinaryStream.once('error', rejectUpload);
-      file.stream.pipe(cloudinaryStream);
-    } catch (error) {
-      rejectUpload(error);
-    }
-  });
-  if (!options.cloudinary) cloudinaryStorage._removeFile = (req, file, callback) => {
-    mediaCloudinary.uploader.destroy(file.filename, {
-      invalidate: true,
-      resource_type: file.fieldname === 'poster' ? 'image' : 'video',
-    }, callback);
+    },
+    _removeFile(_req, file, callback) {
+      deleteR2Asset(file.filename).then(() => callback(null), callback);
+    },
   };
   const fileFilter = (_req, file, callback) => {
     const extension = path.extname(file.originalname).toLowerCase();
@@ -239,7 +263,7 @@ function createApp(options = {}) {
     callback(null, true);
   };
   const uploadOptions = {
-    storage: cloudinaryStorage,
+    storage: r2Storage,
     limits: { fileSize: options.uploadFileSizeLimit ?? 5 * 1024 * 1024 * 1024, files: 2 },
     fileFilter,
   };
@@ -318,12 +342,12 @@ function createApp(options = {}) {
         year: '',
         fileName: videoFileName,
         storageName: videoFile?.filename || null,
-        storageDirectory: null,
+        storageDirectory: videoFile ? 'r2' : null,
         mimeType: videoFile ? VIDEO_MIME_TYPES.get(path.extname(videoFile.originalname).toLowerCase()) : null,
         size: videoFile?.size || 0,
         videoUrl,
         posterStorageName: posterFile?.filename || null,
-        posterStorageDirectory: null,
+        posterStorageDirectory: posterFile ? 'r2' : null,
         posterMimeType: posterFile ? POSTER_MIME_TYPES.get(path.extname(posterFile.originalname).toLowerCase()) : null,
         posterUrl: posterUrl || null,
         uploadedAt: new Date().toISOString(),
@@ -405,11 +429,11 @@ function createApp(options = {}) {
         year,
         fileName: path.basename(movieFile.originalname),
         storageName: movieFile.filename,
-        storageDirectory: null,
+        storageDirectory: 'r2',
         mimeType: VIDEO_MIME_TYPES.get(path.extname(movieFile.originalname).toLowerCase()),
         size: movieFile.size,
         posterStorageName: posterFile?.filename || null,
-        posterStorageDirectory: null,
+        posterStorageDirectory: posterFile ? 'r2' : null,
         posterMimeType: posterFile ? POSTER_MIME_TYPES.get(path.extname(posterFile.originalname).toLowerCase()) : null,
         videoUrl: movieFile.path,
         posterUrl: posterFile?.path || null,
@@ -455,7 +479,7 @@ function createApp(options = {}) {
       if (description !== null) movie.description = description;
       if (posterFile) {
         movie.posterStorageName = posterFile.filename;
-        movie.posterStorageDirectory = null;
+        movie.posterStorageDirectory = 'r2';
         movie.posterMimeType = POSTER_MIME_TYPES.get(path.extname(posterFile.originalname).toLowerCase());
         movie.posterUrl = posterFile.path;
       }
@@ -559,17 +583,17 @@ function createApp(options = {}) {
     if (error.type === 'entity.too.large' || error.status === 413) {
       return res.status(413).json({ error: 'File too large, use a URL or smaller file' });
     }
-    if (error.code === 'CLOUDINARY_UPLOAD_FAILED') {
-      console.error('Cloudinary upload failed:', error.cause || error);
-      const message = error.cause?.message || '';
+    if (error.code === 'R2_NOT_CONFIGURED') {
+      return res.status(503).json({ error: error.message });
+    }
+    if (error.code === 'R2_UPLOAD_FAILED') {
+      console.error('Cloudflare R2 upload failed:', error.cause || error);
+      const cause = error.cause || {};
       const uploadLabel = error.uploadField === 'poster' ? 'poster image' : 'movie video';
-      if (error.http_code === 413 || /file.{0,30}(?:size|large)|too large|maximum.{0,20}size/i.test(message)) {
-        return res.status(413).json({ error: `This ${uploadLabel} exceeds the upload limit for the Cloudinary account. Use a smaller file or increase the account limit.` });
+      if (cause.name === 'TimeoutError' || cause.name === 'AbortError' || ['ETIMEDOUT', 'ECONNRESET'].includes(cause.code)) {
+        return res.status(504).json({ error: `The Cloudflare R2 ${uploadLabel} upload timed out. Retry on a stable connection.` });
       }
-      if (error.http_code === 499 || /timeout|timed out/i.test(message)) {
-        return res.status(504).json({ error: `The Cloudinary ${uploadLabel} upload timed out. Retry on a stable connection or use a smaller file.` });
-      }
-      return res.status(502).json({ error: `Cloudinary could not save the ${uploadLabel}. Check its credentials and account limits, then try again.` });
+      return res.status(502).json({ error: `Cloudflare R2 could not save the ${uploadLabel}. Check the R2 credentials, bucket, and public URL configuration, then retry.` });
     }
     if (error instanceof multer.MulterError && error.code === 'LIMIT_FILE_SIZE') {
       return res.status(413).json({ error: 'File too large, use a URL or smaller file' });
