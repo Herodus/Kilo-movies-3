@@ -45,12 +45,12 @@ function createTestCloudinary({ chunkedError } = {}) {
     uploads,
     chunkedUploads,
     uploader: {
-      upload_stream(first, second) {
-        const options = typeof first === 'function' ? second : first;
-        const respond = typeof first === 'function' ? first : second;
+      upload_stream(options, respond) {
+        if (typeof respond !== 'function') throw new TypeError('callback is not a function');
         return createUploadStream(options, respond, 'standard');
       },
-      upload_chunked_stream(respond, options) {
+      upload_chunked_stream(options, respond) {
+        if (typeof respond !== 'function') throw new TypeError('callback is not a function');
         return createUploadStream(options, respond, 'chunked');
       },
       destroy(publicId, _options, callback) {
@@ -442,6 +442,44 @@ test('Admin upload gives a clear timeout response when a Cloudinary video upload
     assert.equal(response.status, 504);
     assert.deepEqual(await response.json(), {
       error: 'The Cloudinary movie video upload timed out. Retry on a stable connection or use a smaller file.',
+    });
+    assert.deepEqual(await (await fetch(`${baseUrl}/api/movies`, { headers: { Connection: 'close' } })).json(), []);
+  } finally {
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test('Admin upload handles Cloudinary 413 responses without crashing the server', async () => {
+  const dataDir = await fs.mkdtemp(path.join(__dirname, '.kilo-test-'));
+  const testCloudinary = createTestCloudinary({
+    chunkedError: { message: 'Server returned unexpected status code - 413', http_code: 413, name: 'UnexpectedResponse' },
+  });
+  const server = createHttpServer(createApp({ dataDir, adminPassword: 'test-secret', cloudinary: testCloudinary }));
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const login = await fetch(`${baseUrl}/api/admin/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Connection: 'close' },
+      body: JSON.stringify({ password: 'test-secret' }),
+    });
+    const cookie = login.headers.get('set-cookie').split(';')[0];
+    const form = new FormData();
+    form.set('title', 'Rejected Video');
+    form.set('video', new Blob(['video bytes'], { type: 'video/mp4' }), 'video.mp4');
+    const response = await fetch(`${baseUrl}/admin/add`, {
+      method: 'POST',
+      headers: { Cookie: cookie, Connection: 'close' },
+      body: form,
+    });
+
+    assert.equal(response.status, 413);
+    assert.deepEqual(await response.json(), {
+      error: 'This movie video exceeds the upload limit for the Cloudinary account. Use a smaller file or increase the account limit.',
     });
     assert.deepEqual(await (await fetch(`${baseUrl}/api/movies`, { headers: { Connection: 'close' } })).json(), []);
   } finally {

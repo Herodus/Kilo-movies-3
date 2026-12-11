@@ -204,13 +204,13 @@ function createApp(options = {}) {
 
     try {
       if (file.fieldname === 'poster') {
-        cloudinaryStream = mediaCloudinary.uploader.upload_stream(completeUpload, uploadOptions);
+        cloudinaryStream = mediaCloudinary.uploader.upload_stream(uploadOptions, completeUpload);
       } else {
-        cloudinaryStream = mediaCloudinary.uploader.upload_chunked_stream(completeUpload, {
+        cloudinaryStream = mediaCloudinary.uploader.upload_chunked_stream({
           ...uploadOptions,
           chunk_size: options.cloudinaryChunkSize ?? 20_000_000,
           timeout: options.cloudinaryUploadTimeoutMs ?? 10 * 60 * 1000,
-        });
+        }, completeUpload);
       }
       file.stream.once('error', rejectUpload);
       cloudinaryStream.once('error', rejectUpload);
