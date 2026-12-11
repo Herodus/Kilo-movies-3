@@ -470,7 +470,7 @@ test('Admin upload reports R2 storage failures without crashing the server', asy
   }
 });
 
-test('Admin upload clearly reports when the R2 public bucket is not configured', async () => {
+test('Admin upload returns to the Admin interface when R2 is not configured and URL-only movies still work', async () => {
   const dataDir = await fs.mkdtemp(path.join(__dirname, '.kilo-test-'));
   const server = createHttpServer(createApp({
     dataDir,
@@ -497,10 +497,32 @@ test('Admin upload clearly reports when the R2 public bucket is not configured',
       method: 'POST',
       headers: { Cookie: cookie, Connection: 'close' },
       body: form,
+      redirect: 'manual',
     });
 
-    assert.equal(response.status, 503);
-    assert.match((await response.json()).error, /Cloudflare R2 is not configured/);
+    assert.equal(response.status, 303);
+    assert.equal(response.headers.get('location'), '/admin?upload=storage-unavailable');
+
+    const adminPage = await fetch(`${baseUrl}${response.headers.get('location')}`, {
+      headers: { Cookie: cookie, Connection: 'close' },
+    });
+    assert.equal(adminPage.status, 200);
+    const adminHtml = await adminPage.text();
+    assert.match(adminHtml, /File uploads are unavailable right now/);
+    assert.match(adminHtml, /action="\/admin\/add"/);
+    assert.match(adminHtml, /Video URL/);
+
+    const urlOnlyForm = new FormData();
+    urlOnlyForm.set('title', 'URL-only movie');
+    urlOnlyForm.set('videoUrl', 'https://example.com/movie.mp4');
+    const urlOnlyResponse = await fetch(`${baseUrl}/admin/add`, {
+      method: 'POST',
+      headers: { Cookie: cookie, Connection: 'close' },
+      body: urlOnlyForm,
+      redirect: 'manual',
+    });
+    assert.equal(urlOnlyResponse.status, 302);
+    assert.deepEqual(await (await fetch(`${baseUrl}/api/movies`, { headers: { Connection: 'close' } })).json().then((movies) => movies.map(({ title }) => title)), ['URL-only movie']);
   } finally {
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));

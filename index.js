@@ -280,10 +280,15 @@ function createApp(options = {}) {
     },
   }));
 
-  app.get('/admin', async (_req, res, next) => {
+  app.get('/admin', async (req, res, next) => {
     try {
       const adminHtml = fs.readFileSync(path.join(__dirname, 'public', 'admin.html'), 'utf8');
-      res.type('html').send(adminHtml.replace('<!-- MOVIE_COUNT -->', `(${(await readMovies()).length})`));
+      const uploadNotice = req.query.upload === 'storage-unavailable'
+        ? 'File uploads are unavailable right now. You can still add a movie by entering a direct HTTPS link in Video URL.'
+        : '';
+      res.type('html').send(adminHtml
+        .replace('<!-- MOVIE_COUNT -->', `(${(await readMovies()).length})`)
+        .replace('<!-- ADMIN_NOTICE -->', uploadNotice));
     } catch (error) {
       next(error);
     }
@@ -579,11 +584,14 @@ function createApp(options = {}) {
     });
   });
 
-  app.use((error, _req, res, _next) => {
+  app.use((error, req, res, _next) => {
     if (error.type === 'entity.too.large' || error.status === 413) {
       return res.status(413).json({ error: 'File too large, use a URL or smaller file' });
     }
     if (error.code === 'R2_NOT_CONFIGURED') {
+      if (req.method === 'POST' && req.path === '/admin/add') {
+        return res.redirect(303, '/admin?upload=storage-unavailable');
+      }
       return res.status(503).json({ error: error.message });
     }
     if (error.code === 'R2_UPLOAD_FAILED') {
